@@ -1,0 +1,23 @@
+{
+  "generated_at": "2026-12-28T06:02:34.915166+00:00",
+  "summary": {
+    "up_to_date": 0,
+    "update_available": 1,
+    "no_checkver": 0,
+    "failed": 0,
+    "skipped": 0
+  },
+  "results": [
+    {
+      "app_name": "Python",
+      "bucket": "bucket",
+      "manifest_path": "D:\\PortableGit\\workdir\\py-scoop-version-checker\\bucket\\Python.json",
+      "manifest_version": "3.15.2",
+      "local_version": "3.15.2",
+      "latest_version": "3.15.3",
+      "status": "update_available",
+      "error": null,
+      "checked_at": "2026-12-28T06:02:34.901704+00:00"
+    }
+  ]
+}

@@ -3,7 +3,7 @@ from pathlib import Path
 import json
 import subprocess
 import logging
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -11,13 +11,9 @@ logger = logging.getLogger(__name__)
 class ScoopManifestLoader:
     def __init__(self, scoop_root: Optional[str] = None):
         """
-        :param scoop_root: scoop 根目录，默认自动识别（%USERPROFILE%\scoop）
+        :param scoop_root: Scoop 根目录，默认使用用户目录下的 scoop
         """
-        if scoop_root:
-            self.scoop_root = Path(scoop_root)
-        else:
-            # Windows 默认 scoop 路径
-            self.scoop_root = Path.home() / "scoop"
+        self.scoop_root = Path(scoop_root).expanduser() if scoop_root else Path.home() / "scoop"
         self.apps_dir = self.scoop_root / "apps"
         self._scoop_list_cache: Optional[Dict[str, str]] = None
 
@@ -26,22 +22,27 @@ class ScoopManifestLoader:
         加载单个 manifest json 文件，返回解析后的 manifest
         返回 None 代表文件损坏/无法读取
         """
-        if not manifest_path.exists():
-            logger.warning(f"Manifest 文件不存在：{manifest_path}")
-            return None
-        try:
-            with manifest_path.open("r", encoding="utf-8") as f:
-                manifest = json.load(f)
-        except json.JSONDecodeError as e:
-            logger.error(f"JSON 解析失败 {manifest_path}: {e}")
-            return None
-        except Exception as e:
-            logger.error(f"读取文件异常 {manifest_path}: {e}")
+        manifest_path = Path(manifest_path)
+        if not manifest_path.is_file():
+            logger.warning("Manifest 文件不存在：%s", manifest_path)
             return None
 
-        # 基础校验：必须要有 version
-        if "version" not in manifest:
-            logger.warning(f"manifest {manifest_path} 缺少 version 字段")
+        try:
+            with manifest_path.open("r", encoding="utf-8") as file:
+                manifest = json.load(file)
+        except json.JSONDecodeError as error:
+            logger.error("JSON 解析失败 %s: %s", manifest_path, error)
+            return None
+        except OSError as error:
+            logger.error("读取文件异常 %s: %s", manifest_path, error)
+            return None
+
+        if not isinstance(manifest, dict):
+            logger.warning("manifest 根节点不是对象：%s", manifest_path)
+            return None
+        if not isinstance(manifest.get("version"), str) or not manifest["version"].strip():
+            logger.warning("manifest 缺少有效 version 字段：%s", manifest_path)
+            return None
         return manifest
 
     def get_local_installed_versions(self) -> Dict[str, str]:
@@ -58,30 +59,34 @@ class ScoopManifestLoader:
                 ["scoop", "list", "--json"],
                 capture_output=True,
                 text=True,
-                check=True
+                check=True,
+                timeout=15,
             )
             data = json.loads(proc.stdout)
-            for item in data:
+            items = data if isinstance(data, list) else data.get("apps", [])
+            if not isinstance(items, list):
+                raise ValueError("scoop list --json 返回格式异常")
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
                 name = item.get("name")
-                ver = item.get("version")
-                if name and ver:
-                    result[name] = ver
+                version = item.get("version")
+                if isinstance(name, str) and isinstance(version, str):
+                    result[name.casefold()] = version
         except FileNotFoundError:
-            logger.warning("scoop 命令不在 PATH，无法执行 scoop list")
-        except Exception as e:
-            logger.warning(f"scoop list --json 执行失败：{e}")
+            logger.warning("scoop 命令不在 PATH，无法读取本地安装版本")
+        except (subprocess.SubprocessError, json.JSONDecodeError, ValueError) as error:
+            logger.warning("scoop list --json 执行失败：%s", error)
 
         self._scoop_list_cache = result
         return result
 
-    def get_local_version_for_app(self, app_name: str, manifest_ver: str) -> str:
+    def get_local_version_for_app(self, app_name: str, manifest_version: str) -> str:
         """
         获取软件本地版本：优先 scoop list 结果，fallback 为 manifest 内 version
         """
-        installed_map = self.get_local_installed_versions()
-        if app_name in installed_map:
-            return installed_map[app_name]
-        return manifest_ver
+        installed = self.get_local_installed_versions()
+        return installed.get(app_name.casefold(), manifest_version)
 
     def scan_bucket(self, bucket_dir: Path) -> list[Dict[str, Any]]:
         """
@@ -96,43 +101,30 @@ class ScoopManifestLoader:
             "has_autoupdate": bool
         }
         """
-        if not bucket_dir.exists() or not bucket_dir.is_dir():
-            logger.error(f"bucket 目录不存在：{bucket_dir}")
+        bucket_dir = Path(bucket_dir)
+        if not bucket_dir.is_dir():
+            logger.error("bucket 目录不存在：%s", bucket_dir)
             return []
 
-        bucket_name = bucket_dir.name
-        manifest_items = []
-        for json_file in bucket_dir.glob("*.json"):
-            manifest = self.load_manifest_file(json_file)
+        items: list[Dict[str, Any]] = []
+        for manifest_path in sorted(bucket_dir.glob("*.json"), key=lambda path: path.name.casefold()):
+            manifest = self.load_manifest_file(manifest_path)
             if manifest is None:
                 continue
 
-            app_name = json_file.stem
-            manifest_ver = manifest.get("version", "")
-            local_ver = self.get_local_version_for_app(app_name, manifest_ver)
-            has_autoupdate = "autoupdate" in manifest
-
-            manifest_items.append({
+            app_name = manifest_path.stem
+            manifest_version = manifest["version"]
+            items.append({
                 "app_name": app_name,
-                "bucket": bucket_name,
-                "manifest_path": str(json_file.resolve()),
+                "bucket": bucket_dir.name,
+                "manifest_path": str(manifest_path.resolve()),
                 "manifest": manifest,
-                "local_version": local_ver,
-                "has_autoupdate": has_autoupdate
+                "manifest_version": manifest_version,
+                "local_version": self.get_local_version_for_app(app_name, manifest_version),
+                "has_checkver": "checkver" in manifest,
+                "has_autoupdate": "autoupdate" in manifest,
             })
-        return manifest_items
-
-    def scan_buckets(self, buckets_root: Path) -> list[Dict[str, Any]]:
-        """
-        扫描 buckets 根目录下全部 bucket 子文件夹
-        buckets_root 示例： ~/scoop/buckets
-        """
-        all_items = []
-        for bucket_dir in buckets_root.iterdir():
-            if bucket_dir.is_dir():
-                items = self.scan_bucket(bucket_dir)
-                all_items.extend(items)
-        return all_items
+        return items
 
 
 # 简单测试入口

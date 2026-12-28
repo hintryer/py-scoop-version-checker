@@ -1,0 +1,19 @@
+bucket_paths:
+  - "./bucket"
+
+http:
+  timeout: 15
+  retries: 2
+  user_agent: "py-scoop-version-checker/1.0"
+  github_token_env: "GITHUB_TOKEN"
+
+cache:
+  ttl_seconds: 3600
+
+storage:
+  state_file: "data/software_state.json"
+  history_file: "data/version_history.json"
+
+logging:
+  level: "INFO"
+  file: "logs/app.log"
